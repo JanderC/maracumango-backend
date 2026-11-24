@@ -35,6 +35,7 @@ app.use('/api/inventario', require('./modules/inventario/inventario.routes'));
 app.use('/api/menu', require('./modules/menu/menu.routes'));
 app.use('/api/carpetas', require('./modules/carpetas/carpetas.routes'));
 app.use('/api/caja', require('./modules/caja/caja.routes'));
+app.use('/api/pedidos-espera', require('./modules/pedidos_espera/pedidos_espera.routes'));
 // Ruta base
 app.get('/', (req, res) => {
   res.json({ mensaje: '🥭 Maracu Mango API funcionando correctamente' });
