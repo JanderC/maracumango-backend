@@ -1,6 +1,7 @@
 const pool = require('../../config/db');
 const { eliminarImagen } = require('../../config/almacenamiento');
 const { resolverCodigo } = require('../../utils/codigo.helper');
+const { camposPrecioVenta, pctVigente, leerDescuento, ErrorDescuento } = require('../../utils/descuentos');
 
 // Sanitiza valores numéricos — convierte '' o null a null
 const num = (val) => {
@@ -110,6 +111,9 @@ const obtenerProductos = async (req, res) => {
               i.cantidad AS stock_inventario,
               padre.nombre AS producto_padre_nombre,
               cp.nombre AS carpeta_nombre,
+              to_char(p.descuento_desde, 'YYYY-MM-DD') AS descuento_desde,
+              to_char(p.descuento_hasta, 'YYYY-MM-DD') AS descuento_hasta,
+              ${pctVigente('p')} AS descuento_pct_vigente,
               ROUND(
                 CASE WHEN p.costo_unitario_cop > 0
                   THEN ((p.precio_final_cop - p.costo_unitario_cop) / p.costo_unitario_cop) * 100
@@ -130,10 +134,36 @@ const obtenerProductos = async (req, res) => {
   }
 };
 
+// PATCH /productos/descuento-masivo  { descuento_pct, descuento_desde, descuento_hasta } o { quitar: true }
+// Programa (o quita) el mismo descuento en TODOS los productos.
+const descuentoMasivo = async (req, res) => {
+  try {
+    let d = null;
+    if (!req.body?.quitar) {
+      try { d = leerDescuento(req.body); } catch (e) {
+        if (e instanceof ErrorDescuento) return res.status(400).json({ mensaje: e.message });
+        throw e;
+      }
+      if (!d) return res.status(400).json({ mensaje: 'Indica el porcentaje y el día del descuento' });
+    }
+    const r = await pool.query(
+      `UPDATE productos SET descuento_pct = $1, descuento_desde = $2, descuento_hasta = $3`,
+      [d ? d.pct : null, d ? d.desde : null, d ? d.hasta : null]
+    );
+    res.json({
+      mensaje: d ? `Descuento de ${d.pct}% programado en ${r.rowCount} productos` : `Se quitó el descuento de ${r.rowCount} productos`,
+      productos: r.rowCount
+    });
+  } catch (err) {
+    console.error('Error en descuento masivo:', err.message);
+    res.status(500).json({ mensaje: 'Error programando el descuento' });
+  }
+};
+
 const obtenerProductosActivos = async (req, res) => {
   try {
     const resultado = await pool.query(
-      `SELECT p.id, p.nombre, p.descripcion, p.precio_final_cop, p.precio_final_usd,
+      `SELECT p.id, p.nombre, p.descripcion, ${camposPrecioVenta('p')},
               p.imagen_url, p.tiene_toppings, p.categoria_id, p.orden,
               c.nombre AS categoria,
               EXISTS(
@@ -159,7 +189,7 @@ const obtenerVariantesProducto = async (req, res) => {
   const { id } = req.params;
   try {
     const resultado = await pool.query(
-      `SELECT p.id, p.nombre, p.descripcion, p.precio_final_cop, p.precio_final_usd,
+      `SELECT p.id, p.nombre, p.descripcion, ${camposPrecioVenta('p')},
               p.imagen_url, p.tiene_toppings, p.categoria_id, p.orden
        FROM productos p
        WHERE p.producto_padre_id = $1 AND COALESCE(p.activo, true) = true
@@ -178,6 +208,8 @@ const obtenerProducto = async (req, res) => {
   try {
     const producto = await pool.query(
       `SELECT p.*,
+              to_char(p.descuento_desde, 'YYYY-MM-DD') AS descuento_desde,
+              to_char(p.descuento_hasta, 'YYYY-MM-DD') AS descuento_hasta,
               c.nombre AS categoria,
               i.nombre AS inventario_nombre,
               i.cantidad AS stock_inventario
@@ -279,6 +311,11 @@ const crearProducto = async (req, res) => {
     if (toppingsIds === null) {
       return res.status(400).json({ mensaje: 'El formato de los toppings no es válido' });
     }
+    let descuento;
+    try { descuento = leerDescuento(req.body); } catch (e) {
+      if (e instanceof ErrorDescuento) return res.status(400).json({ mensaje: e.message });
+      throw e;
+    }
 
     const precio_final_cop = calcularPrecioFinalCop(costoCopNum, porcentajeNum, precioManualCopNum, usarManual);
     const tasaPorUsd = parseFloat(tasaCop.tasa_por_usd);
@@ -303,8 +340,9 @@ const crearProducto = async (req, res) => {
      costo_unitario_cop, porcentaje_ganancia, precio_manual_cop, usar_precio_manual,
      precio_final_cop, tasa_cambio_usada,
      costo_unitario, precio_manual, precio_final_usd, precio_usd,
-     imagen_url, imagen_public_id, tiene_toppings, codigo, producto_padre_id, carpeta_id, orden)
-   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+     imagen_url, imagen_public_id, tiene_toppings, codigo, producto_padre_id, carpeta_id, orden,
+     descuento_pct, descuento_desde, descuento_hasta)
+   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
    RETURNING *`,
   [
     String(nombre).trim(),
@@ -327,7 +365,10 @@ const crearProducto = async (req, res) => {
     codigoFinal,
     padreId,
     carpetaId,
-    ordenNum
+    ordenNum,
+    descuento ? descuento.pct : null,
+    descuento ? descuento.desde : null,
+    descuento ? descuento.hasta : null
   ]
 );
 
@@ -444,6 +485,11 @@ const actualizarProducto = async (req, res) => {
     if (toppingsIds === null) {
       return res.status(400).json({ mensaje: 'El formato de los toppings no es válido' });
     }
+    let descuento; // undefined = no se tocó, null = quitar, objeto = programar
+    try { descuento = leerDescuento(req.body); } catch (e) {
+      if (e instanceof ErrorDescuento) return res.status(400).json({ mensaje: e.message });
+      throw e;
+    }
 
     const precio_final_cop = calcularPrecioFinalCop(costoCopNum, porcentajeNum, precioManualCopNum, usarManual);
 
@@ -516,6 +562,12 @@ const actualizarProducto = async (req, res) => {
           id
         ]
       );
+      if (descuento !== undefined) {
+        resultado = await client.query(
+          `UPDATE productos SET descuento_pct = $1, descuento_desde = $2, descuento_hasta = $3 WHERE id = $4 RETURNING *`,
+          [descuento ? descuento.pct : null, descuento ? descuento.desde : null, descuento ? descuento.hasta : null, id]
+        );
+      }
 
       // Actualizar toppings
       if (toppingsIds !== undefined) {
@@ -676,6 +728,7 @@ const guardarRecetaProducto = async (req, res) => {
 };
 
 module.exports = {
+  descuentoMasivo,
   obtenerProductos,
   obtenerProductosActivos,
   obtenerVariantesProducto,

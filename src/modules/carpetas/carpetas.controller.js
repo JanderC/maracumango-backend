@@ -1,5 +1,6 @@
 const pool = require('../../config/db');
 const { eliminarImagen } = require('../../config/almacenamiento');
+const { camposPrecioVenta } = require('../../utils/descuentos');
 
 // ── Admin: todas las carpetas (de un nivel dado) con conteo de productos ───
 // ?carpeta_padre_id=  -> si no se envía, trae las de primer nivel (padre = NULL)
@@ -112,9 +113,9 @@ const obtenerCarpeta = async (req, res) => {
 
     // Productos directos de esta carpeta, respetando el orden manual
     const productos = await pool.query(
-      `SELECT id, nombre, descripcion, precio_final_cop, precio_final_usd,
-              imagen_url, tiene_toppings, categoria_id, orden
-       FROM productos
+      `SELECT p.id, p.nombre, p.descripcion, ${camposPrecioVenta('p')},
+              p.imagen_url, p.tiene_toppings, p.categoria_id, p.orden
+       FROM productos p
        WHERE carpeta_id = $1 AND COALESCE(activo, true) = true
        ORDER BY orden ASC, nombre ASC`,
       [id]

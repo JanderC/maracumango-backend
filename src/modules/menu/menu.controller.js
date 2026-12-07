@@ -1,4 +1,5 @@
 const pool = require('../../config/db');
+const { camposPrecioVenta } = require('../../utils/descuentos');
 
 // ── Endpoints públicos, sin verificarToken ──────────────────────────────────
 // Usados por la pantalla /menu (cliente sin sesión). Solo exponen campos
@@ -7,7 +8,7 @@ const pool = require('../../config/db');
 const obtenerProductosMenu = async (req, res) => {
   try {
     const resultado = await pool.query(
-      `SELECT p.id, p.nombre, p.descripcion, p.precio_final_cop, p.precio_final_usd,
+      `SELECT p.id, p.nombre, p.descripcion, ${camposPrecioVenta('p')},
               p.imagen_url, p.tiene_toppings, p.categoria_id,
               c.nombre AS categoria
        FROM productos p
@@ -26,7 +27,7 @@ const obtenerProductoMenu = async (req, res) => {
   const { id } = req.params;
   try {
     const producto = await pool.query(
-      `SELECT p.id, p.nombre, p.descripcion, p.precio_final_cop, p.precio_final_usd,
+      `SELECT p.id, p.nombre, p.descripcion, ${camposPrecioVenta('p')},
               p.imagen_url, p.tiene_toppings, p.categoria_id,
               c.nombre AS categoria
        FROM productos p

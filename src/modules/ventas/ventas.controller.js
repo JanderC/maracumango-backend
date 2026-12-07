@@ -1,5 +1,6 @@
 const pool = require('../../config/db');
 const bcrypt = require('bcryptjs');
+const { precioVigente, pctVigente } = require('../../utils/descuentos');
 
 const obtenerVentas = async (req, res) => {
   try {
@@ -231,7 +232,9 @@ const crearVenta = async (req, res) => {
 
       // Obtener producto — precio_final_cop es la fuente de verdad real
       const producto = await client.query(
-        'SELECT id, nombre, precio_final_cop, costo_unitario_cop FROM productos WHERE id = $1 AND COALESCE(activo, true) = true',
+        `SELECT p.id, p.nombre, p.precio_final_cop AS precio_normal_cop, ${precioVigente('p')} AS precio_final_cop,
+                ${pctVigente('p')} AS descuento_pct, p.costo_unitario_cop
+           FROM productos p WHERE p.id = $1 AND COALESCE(p.activo, true) = true`,
         [producto_id]
       );
 
@@ -241,7 +244,10 @@ const crearVenta = async (req, res) => {
       }
 
       const prod = producto.rows[0];
+      // Precio de hoy: si el producto tiene un descuento programado para hoy ya viene aplicado
       let precio_unitario_cop = parseFloat(prod.precio_final_cop);
+      const precio_normal_cop = parseFloat(prod.precio_normal_cop);
+      const descuento_pct = prod.descuento_pct !== null ? parseFloat(prod.descuento_pct) : null;
       let costo_unitario_cop = parseFloat(prod.costo_unitario_cop);
 
       // Sumar toppings al precio (toppings ya tienen precio_cop propio)
@@ -285,6 +291,8 @@ const crearVenta = async (req, res) => {
         costo_unitario_cop,
         subtotal_cop,
         ganancia_cop,
+        precio_normal_cop,
+        descuento_pct,
         toppings: toppings_procesados
       });
     }
@@ -406,8 +414,8 @@ const crearVenta = async (req, res) => {
         `INSERT INTO items_venta
           (venta_id, producto_id, cantidad,
            precio_unitario_usd, costo_unitario_usd, subtotal_usd, ganancia_usd,
-           precio_unitario_cop, costo_unitario_cop, subtotal_cop, ganancia_cop)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+           precio_unitario_cop, costo_unitario_cop, subtotal_cop, ganancia_cop, precio_normal_cop, descuento_pct)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          RETURNING id`,
         [
           venta.id,
@@ -420,7 +428,9 @@ const crearVenta = async (req, res) => {
           item.precio_unitario_cop,
           item.costo_unitario_cop,
           item.subtotal_cop,
-          item.ganancia_cop
+          item.ganancia_cop,
+          item.precio_normal_cop,
+          item.descuento_pct
         ]
       );
 

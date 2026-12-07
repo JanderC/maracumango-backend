@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const {
+  descuentoMasivo,
   obtenerProductos,
   obtenerProductosActivos,
   obtenerVariantesProducto,
@@ -23,6 +24,7 @@ router.get('/:id', verificarToken, obtenerProducto);
 
 // Solo admin
 router.get('/', verificarToken, verificarRol('admin'), obtenerProductos);
+router.patch('/descuento-masivo', verificarToken, verificarRol('admin'), descuentoMasivo);
 router.post('/', verificarToken, verificarRol('admin'), subirImagenOpcional('productos'), crearProducto);
 router.put('/:id', verificarToken, verificarRol('admin'), subirImagenOpcional('productos'), actualizarProducto);
 router.patch('/:id/toggle', verificarToken, verificarRol('admin'), toggleActivoProducto);
