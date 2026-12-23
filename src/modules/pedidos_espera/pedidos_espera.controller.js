@@ -28,6 +28,8 @@ const crear = async (req, res) => {
     if (!referencia) return res.status(400).json({ mensaje: 'Escribe un nombre o seña para reconocer el pedido' });
     if (!Array.isArray(items) || items.length === 0) return res.status(400).json({ mensaje: 'El pedido está vacío' });
     if (items.some(i => !i || !i.id || !(Number(i.cantidad) > 0))) return res.status(400).json({ mensaje: 'El pedido tiene productos inválidos' });
+    const caja = await pool.query(`SELECT 1 FROM caja_sesiones WHERE estado = 'abierta'`);
+    if (!caja.rows.length) return res.status(400).json({ codigo: 'CAJA_CERRADA', mensaje: 'La caja está cerrada. Abre la caja antes de tomar pedidos' });
     const total = Number(req.body.total_cop);
     const n = await pool.query(
       `INSERT INTO pedidos_espera (referencia, items, notas, total_cop, creado_por) VALUES ($1, $2, $3, $4, $5) RETURNING id`,

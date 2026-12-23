@@ -134,6 +134,53 @@ const obtenerVenta = async (req, res) => {
   }
 };
 
+// Suma lo que consume el pedido (recetas de productos y de toppings) por insumo, bloquea
+// esas filas de inventario y, si todo alcanza, lo descuenta. Devuelve la lista de faltantes
+// (vacía si se pudo descontar). Debe llamarse dentro de una transacción.
+const descontarInventario = async (client, itemsProcesados) => {
+  const requerido = new Map(); // inventario_id -> cantidad total
+  const sumar = (id, cant) => { if (cant > 0) requerido.set(id, (requerido.get(id) || 0) + cant); };
+
+  const prodIds = [...new Set(itemsProcesados.map(i => Number(i.producto_id)))];
+  const topIds = [...new Set(itemsProcesados.flatMap(i => i.toppings.map(t => Number(t.topping_id))))];
+  const recP = prodIds.length ? (await client.query(
+    'SELECT producto_id, inventario_id, cantidad_requerida FROM producto_insumos WHERE producto_id = ANY($1::int[])', [prodIds]
+  )).rows : [];
+  const recT = topIds.length ? (await client.query(
+    'SELECT topping_id, inventario_id, cantidad_requerida FROM topping_insumos WHERE topping_id = ANY($1::int[])', [topIds]
+  )).rows : [];
+
+  for (const item of itemsProcesados) {
+    const cant = Number(item.cantidad);
+    recP.filter(r => Number(r.producto_id) === Number(item.producto_id))
+      .forEach(r => sumar(r.inventario_id, (parseFloat(r.cantidad_requerida) || 0) * cant));
+    for (const t of item.toppings) {
+      recT.filter(r => Number(r.topping_id) === Number(t.topping_id))
+        .forEach(r => sumar(r.inventario_id, (parseFloat(r.cantidad_requerida) || 0) * cant));
+    }
+  }
+  if (!requerido.size) return [];
+
+  // ORDER BY id para que dos ventas simultáneas bloqueen en el mismo orden (sin interbloqueos)
+  const inv = (await client.query(
+    'SELECT id, nombre, cantidad, unidad_medida FROM inventario WHERE id = ANY($1::int[]) ORDER BY id FOR UPDATE',
+    [[...requerido.keys()]]
+  )).rows;
+
+  const faltantes = inv
+    .filter(i => parseFloat(i.cantidad) + 1e-9 < requerido.get(i.id))
+    .map(i => ({ inventario_id: i.id, nombre: i.nombre, unidad: i.unidad_medida || '',
+                 disponible: parseFloat(i.cantidad), requerido: requerido.get(i.id) }));
+  if (faltantes.length) return faltantes;
+
+  for (const i of inv) {
+    await client.query('UPDATE inventario SET cantidad = cantidad - $1 WHERE id = $2', [requerido.get(i.id), i.id]);
+  }
+  return [];
+};
+
+const fmtCant = (n) => Number(n).toLocaleString('es-CO', { maximumFractionDigits: 3 });
+
 const crearVenta = async (req, res) => {
   const client = await pool.connect();
 
@@ -217,6 +264,14 @@ const crearVenta = async (req, res) => {
     const tasaCopPorUsd = parseFloat(tasaCopRow.rows[0].tasa_por_usd);
 
     await client.query('BEGIN');
+
+    // No se vende con la caja cerrada. FOR SHARE: si en este momento se está cerrando la
+    // caja (cerrarCaja toma FOR UPDATE) la venta espera y luego ve que quedó cerrada.
+    const cajaAbierta = await client.query(`SELECT id FROM caja_sesiones WHERE estado = 'abierta' FOR SHARE`);
+    if (cajaAbierta.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ codigo: 'CAJA_CERRADA', mensaje: 'La caja está cerrada. Abre la caja antes de registrar pedidos' });
+    }
 
     let total_cop = 0;
     const itemsProcesados = [];
@@ -377,6 +432,21 @@ const crearVenta = async (req, res) => {
       else vueltoEntregado = null;
     }
 
+    // ── Inventario: se verifica y se descuenta dentro de la misma transacción ──
+    // Si algún insumo no alcanza, la venta NO se registra y se dice qué falta.
+    const faltantes = await descontarInventario(client, itemsProcesados);
+    if (faltantes.length) {
+      await client.query('ROLLBACK');
+      const detalle = faltantes
+        .map(f => `${f.nombre}: hay ${fmtCant(f.disponible)}${f.unidad ? ' ' + f.unidad : ''}, se necesitan ${fmtCant(f.requerido)}`)
+        .join(' · ');
+      return res.status(400).json({
+        codigo: 'SIN_INVENTARIO',
+        faltantes,
+        mensaje: `No hay inventario suficiente para este pedido. ${detalle}`
+      });
+    }
+
     // Insertar venta
     const ventaResult = await client.query(
       `INSERT INTO ventas
@@ -446,87 +516,6 @@ const crearVenta = async (req, res) => {
     }
 
     await client.query('COMMIT');
-
-    // ── Descuento de inventario (fuera del commit principal para no bloquear la venta) ──
-    // Se procesa en una transacción separada; si falla no revierte la venta.
-    // Stock negativo se permite pero genera alerta en stock_alertas.
-    try {
-      const clientInv = await pool.connect();
-      try {
-        await clientInv.query('BEGIN');
-
-        for (const item of itemsProcesados) {
-          // Receta del producto
-          const recetaProducto = await clientInv.query(
-            `SELECT pi.*, i.nombre AS insumo_nombre
-             FROM producto_insumos pi
-             JOIN inventario i ON pi.inventario_id = i.id
-             WHERE pi.producto_id = $1`,
-            [item.producto_id]
-          );
-
-          for (const ins of recetaProducto.rows) {
-            const totalDescontar = parseFloat(ins.cantidad_requerida) * item.cantidad;
-            const stockRes = await clientInv.query(
-              `UPDATE inventario SET cantidad = cantidad - $1 WHERE id = $2 RETURNING cantidad, nombre`,
-              [totalDescontar, ins.inventario_id]
-            );
-            const stockResultante = parseFloat(stockRes.rows[0].cantidad);
-            if (stockResultante < 0) {
-              await clientInv.query(
-                `INSERT INTO stock_alertas (venta_id, inventario_id, inventario_nombre, cantidad_descontada, stock_resultante, mensaje)
-                 VALUES ($1, $2, $3, $4, $5, $6)`,
-                [
-                  venta.id, ins.inventario_id, stockRes.rows[0].nombre,
-                  totalDescontar, stockResultante,
-                  `Stock insuficiente al vender producto #${item.producto_id} × ${item.cantidad}. Stock resultante: ${stockResultante}`
-                ]
-              );
-            }
-          }
-
-          // Receta de cada topping del item
-          for (const topping of item.toppings) {
-            const recetaTopping = await clientInv.query(
-              `SELECT ti.*, i.nombre AS insumo_nombre
-               FROM topping_insumos ti
-               JOIN inventario i ON ti.inventario_id = i.id
-               WHERE ti.topping_id = $1`,
-              [topping.topping_id]
-            );
-
-            for (const ins of recetaTopping.rows) {
-              const totalDescontar = parseFloat(ins.cantidad_requerida) * item.cantidad;
-              const stockRes = await clientInv.query(
-                `UPDATE inventario SET cantidad = cantidad - $1 WHERE id = $2 RETURNING cantidad, nombre`,
-                [totalDescontar, ins.inventario_id]
-              );
-              const stockResultante = parseFloat(stockRes.rows[0].cantidad);
-              if (stockResultante < 0) {
-                await clientInv.query(
-                  `INSERT INTO stock_alertas (venta_id, inventario_id, inventario_nombre, cantidad_descontada, stock_resultante, mensaje)
-                   VALUES ($1, $2, $3, $4, $5, $6)`,
-                  [
-                    venta.id, ins.inventario_id, stockRes.rows[0].nombre,
-                    totalDescontar, stockResultante,
-                    `Stock insuficiente al descontar topping #${topping.topping_id} × ${item.cantidad}. Stock resultante: ${stockResultante}`
-                  ]
-                );
-              }
-            }
-          }
-        }
-
-        await clientInv.query('COMMIT');
-      } catch (eInv) {
-        await clientInv.query('ROLLBACK');
-        console.error('Error descontando inventario (venta registrada igual):', eInv.message);
-      } finally {
-        clientInv.release();
-      }
-    } catch (ePool) {
-      console.error('No se pudo conectar para descontar inventario:', ePool.message);
-    }
 
     // Retornar pedido completo (se oculta la ganancia si quien vende no es admin)
     const esAdminCreador = req.usuario?.rol === 'admin';
